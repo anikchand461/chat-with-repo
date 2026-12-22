@@ -4,8 +4,8 @@ uvicorn
 sqlalchemy
 requests
 python-dotenv
-langchain-qdrant
-qdrant-client
+langchain-postgres
+pgvector
 langchain_google_genai
 langchain_groq
 langchain-text-splitters
