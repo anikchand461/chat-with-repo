@@ -1,11 +1,20 @@
 import os
 import time
 
-from qdrant_client import QdrantClient
-from qdrant_client.http import models as qmodels
-from langchain_qdrant import QdrantVectorStore
+from langchain_postgres import PGVector
+from sqlalchemy import func
 
 from rag.embedding import EmbeddingModel
+
+
+def _pg_connection_string() -> str:
+    """Return a SQLAlchemy psycopg v3 URL from DATABASE_URL."""
+    url = os.getenv("DATABASE_URL", "")
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://") :]
+    return url
 
 
 class VectorStore:
@@ -16,7 +25,6 @@ class VectorStore:
         persist_directory: str = "chroma_db",  # unused now; kept so existing callers don't need to change
         collection_name: str | None = None,
     ):
-
         self.embedding = EmbeddingModel().get_embedding_model()
 
         self.collection_name = collection_name or (
@@ -26,43 +34,29 @@ class VectorStore:
             .replace(" ", "_")
         )
 
-        self.client = QdrantClient(
-            url=os.getenv("QDRANT_URL"),
-            api_key=os.getenv("QDRANT_API_KEY"),
-        )
-
-        if not self.client.collection_exists(self.collection_name):
-            self._vector_size = len(self.embedding.embed_query("dimension probe"))
-            self._create_collection()
-        else:
-            info = self.client.get_collection(self.collection_name)
-            self._vector_size = info.config.params.vectors.size
-
-        self.db = QdrantVectorStore(
-            client=self.client,
+        self.db = PGVector(
+            embeddings=self.embedding,
             collection_name=self.collection_name,
-            embedding=self.embedding,
-        )
-
-    def _create_collection(self):
-        self.client.create_collection(
-            collection_name=self.collection_name,
-            vectors_config=qmodels.VectorParams(
-                size=self._vector_size,
-                distance=qmodels.Distance.COSINE,
-            ),
+            connection=_pg_connection_string(),
+            use_jsonb=True,
+            engine_args={"pool_pre_ping": True},
         )
 
     def count(self):
         """
         Number of vectors currently stored for this repository's collection.
         """
-
         try:
-            return self.client.count(
-                collection_name=self.collection_name,
-                exact=True,
-            ).count
+            with self.db._make_sync_session() as session:
+                collection = self.db.get_collection(session)
+                if not collection:
+                    return 0
+                return (
+                    session.query(func.count(self.db.EmbeddingStore.id))
+                    .filter(self.db.EmbeddingStore.collection_id == collection.uuid)
+                    .scalar()
+                    or 0
+                )
         except Exception:
             return 0
 
@@ -70,10 +64,9 @@ class VectorStore:
         """
         Remove every document from this repository collection.
         """
-
         try:
-            self.client.delete_collection(self.collection_name)
-            self._create_collection()
+            self.db.delete_collection()
+            self.db.create_collection()
         except Exception:
             pass
 
@@ -95,7 +88,6 @@ class VectorStore:
         `on_progress(done, total)`, if given, is called after each batch -
         used to surface a short "indexing X/Y" status to the frontend.
         """
-
         total = len(documents)
 
         for start in range(0, total, self.BATCH_SIZE):
@@ -106,12 +98,8 @@ class VectorStore:
                     self.db.add_documents(batch)
                     break
                 except Exception as e:
-                    # Retry both Cohere rate limits (429) and transient
-                    # network/timeout errors talking to Qdrant (e.g.
-                    # httpx.WriteTimeout wrapped in
-                    # qdrant_client.http.exceptions.ResponseHandlingException,
-                    # seen upserting to the free-tier cluster under load) -
-                    # a single hiccup shouldn't fail the whole indexing run.
+                    # Retry Cohere rate limits (429) and transient Postgres/network
+                    # hiccups so a single transient failure doesn't abort indexing.
                     msg = str(e).lower()
                     err_type = type(e).__name__
                     transient = (
@@ -119,7 +107,7 @@ class VectorStore:
                         or "TooManyRequests" in err_type
                         or "timed out" in msg
                         or "timeout" in err_type.lower()
-                        or "ResponseHandlingException" in err_type
+                        or "operationalerror" in err_type.lower()
                     )
 
                     if not transient or attempt == self.MAX_ATTEMPTS:
