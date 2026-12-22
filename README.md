@@ -62,7 +62,7 @@ A multi-stage retrieval pipeline, not a single embed-and-search step:
 |---|---|---|
 | Query classification | Keyword / length heuristic (no LLM call) | Routes the question as `lookup` (file / function / usage) or `analysis` (architecture / design) |
 | Multi-query generation | Groq `openai/gpt-oss-20b` | Rephrases the question to widen recall (skipped for lookups) |
-| Embedding & retrieval | Cohere `embed-v4.0` + Qdrant | Vector search over the chunked repository |
+| Embedding & retrieval | Cohere `embed-v4.0` + Neon `pgvector` | Vector search over the chunked repository |
 | Fusion | Reciprocal Rank Fusion | Merges the results of all queries into one ranking |
 | Reranking | Cohere `rerank-v3.5` | Re-scores the fused results against the original question |
 | Repository overview | Built from the repo data | Name, description, file tree and README sent with **every** question |
@@ -70,12 +70,12 @@ A multi-stage retrieval pipeline, not a single embed-and-search step:
 
 ### Indexing
 
-**GitHub API → Loader → Converter → Chunker → Embeddings → Qdrant**
+**GitHub API → Loader → Converter → Chunker → Embeddings → Neon pgvector**
 
 - Lockfiles and generated files (`package-lock.json`, `go.sum`, `*.min.js`, …) are skipped, for any language.
 - Every chunk carries its file path, and repository-level summary documents help with "explain this codebase" questions.
 - Embedding runs in paced batches and waits out rate limits instead of failing.
-- One Qdrant collection per chat, so an index survives restarts and redeploys.
+- One `pgvector` collection per chat, so an index survives restarts and redeploys.
 - Indexing runs in the background with live progress (fetching, then a chunk-by-chunk progress bar). The chat opens only once it's ready, and a failed chat is retried the next time you open it.
 
 ### Answer model
@@ -100,7 +100,7 @@ Answers stream token by token over server-sent events (`/chat/{id}/ask/stream`),
 | Indexing progress | Neon Postgres (AWS) · memory (Render) | `index_progress`, so the Lambda can follow a Fargate job |
 | Parsed repository JSON | Neon Postgres (`repository_json`, JSONB) | Survives restarts; restored to local disk when missing |
 | Repository JSON, working copy | Local disk (`DATA_DIR`) | Fast cache while the server runs; Amazon S3 shares it between AWS instances |
-| Vectors | Qdrant Cloud | One collection per chat |
+| Vectors | Neon Postgres (`pgvector`) | One collection per chat |
 
 **Repository JSON lifecycle.** When a repository is downloaded, its JSON is written to local disk *and* saved to Neon. Questions read the local file. After a restart wipes the disk (Render's free tier, a new Lambda instance), the file is restored from S3 (AWS) or Neon on the first question, with no GitHub download and no re-embedding. Files over `REPO_JSON_DB_MAX_MB` (default 25 MB) aren't saved to Neon and are downloaded from GitHub again after a restart.
 
@@ -154,8 +154,6 @@ cp .env.example .env
 GOOGLE_API_KEY=google_api_key
 COHERE_API_KEY=cohere_api_key
 GROQ_API_KEY=groq_api_key
-QDRANT_URL=https://your-cluster-id.region.aws.cloud.qdrant.io
-QDRANT_API_KEY=qdrant_api_key
 DATABASE_URL=postgresql+psycopg://USER:PASSWORD@YOUR-NEON-HOST/neondb?sslmode=require
 JWT_SECRET=long_random_string    # must be identical on every backend (AWS + Render)
 DODO_API_KEY=dodopayments_api_key
@@ -216,9 +214,9 @@ The backend URLs are `apiPrimary` (AWS) and `apiFallback` (Render) in `mobile/ma
 | Repo JSON cache | Amazon S3 (AWS) · Neon `repository_json` (both) | |
 | Backend · **fallback** | Render | `https://chat-with-repo-4vwy.onrender.com` |
 | Database | Neon Postgres | shared by both backends |
-| Vectors | Qdrant Cloud | shared by both backends |
+| Vectors | Neon Postgres (`pgvector`) | shared by both backends |
 
-Both backends run the **same code** against the **same database and Qdrant cluster**, so users, logins, chats and history are identical whichever one answers. The AWS-only behaviour (Fargate indexing, S3, progress in Postgres) is switched on by environment variables that only the AWS stack sets.
+Both backends run the **same code** against the **same Neon Postgres database**, so users, logins, chats and history are identical whichever one answers. The AWS-only behaviour (Fargate indexing, S3, progress in Postgres) is switched on by environment variables that only the AWS stack sets.
 
 ### Request flow
 
@@ -228,13 +226,13 @@ Browser (Vercel) · Android app
   │
   ├─①─► AWS Lambda  (Function URL, RESPONSE_STREAM)
   │       Lambda Web Adapter → uvicorn → FastAPI
-  │       new chat → ECS Fargate task → GitHub → S3 + Neon → Qdrant
+  │       new chat → ECS Fargate task → GitHub → S3 + Neon (JSON + pgvector)
   │
   │     no headers within 10 s · connection error · 502 / 503 / 504
   │
   └─②─► Render  (same FastAPI code, indexes in-process)
 
-        both → Neon · Qdrant · GitHub · Cohere · Groq · Gemini
+        both → Neon (Postgres + pgvector) · GitHub · Cohere · Groq · Gemini
 ```
 
 ### Failover rules
@@ -288,7 +286,7 @@ Render indexes in-process and keeps progress in memory, so run a **single** work
 
 ### Keeping both backends in sync
 
-- **Same environment variables**, especially `JWT_SECRET` (or logins from one backend are rejected by the other), `DATABASE_URL` and `QDRANT_URL`.
+- **Same environment variables**, especially `JWT_SECRET` (or logins from one backend are rejected by the other) and `DATABASE_URL`.
 - **Same commit on both.** Allowed frontend origins (CORS) are in `backend/app.py`.
 - **Payments.** The Dodo webhook points at one backend; `APP_URL` is where users return after checkout.
 
@@ -312,7 +310,7 @@ Render indexes in-process and keeps progress in memory, so run a **single** work
 ![Cohere](https://img.shields.io/badge/Cohere-Embed%20v4%20%7C%20Rerank%20v3.5-39594D?style=flat-square)
 ![Gemini](https://img.shields.io/badge/Gemini-Flash--Lite%20(backup)-4285F4?style=flat-square&logo=googlegemini&logoColor=white)
 
-![Qdrant](https://img.shields.io/badge/Qdrant-Vector%20Store-DC244C?style=flat-square)
+![pgvector](https://img.shields.io/badge/pgvector-Vector%20Store-336791?style=flat-square&logo=postgresql&logoColor=white)
 ![Neon](https://img.shields.io/badge/Neon-Postgres%20%2B%20JSONB-00E699?style=flat-square&logo=neondatabase&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?style=flat-square&logo=postgresql&logoColor=white)
 
